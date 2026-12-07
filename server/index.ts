@@ -7,6 +7,8 @@ import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
 import { z } from "zod";
 import { rouletteState, rouletteCommand, tickRoulette } from "./roulette.js";
+import { randomUUID } from "node:crypto";
+import { pokerPresence } from "./poker-presence.js";
 import { atomic, db } from "./db.js";
 import {
   adminIds,
@@ -167,7 +169,7 @@ app.post("/api/bot/webhook", async (req, res) => {
   const message = req.body?.message;
   if (
     typeof message?.text === "string" &&
-    /^\/start(?:@\w+)?(?:\s|$)/.test(message.text) &&
+    /^\/(?:start|play|poker|help)(?:@\w+)?(?:\s|$)/.test(message.text) &&
     message.chat?.type === "private"
   ) {
     const invite = message.text.match(
@@ -175,6 +177,8 @@ app.post("/api/bot/webhook", async (req, res) => {
     )?.[1];
     const launchUrl = new URL(publicUrl);
     if (invite) launchUrl.searchParams.set("room", invite);
+    const command = message.text.match(/^\/(\w+)/)?.[1];
+    if (command === "poker") launchUrl.searchParams.set("game", "poker");
     const response = await fetch(
       `https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`,
       {
@@ -184,12 +188,20 @@ app.post("/api/bot/webhook", async (req, res) => {
           chat_id: message.chat.id,
           text: invite
             ? "Тебя пригласили за покерный стол. Открой комнату и займи свободное место."
-            : `Добро пожаловать в ${process.env.APP_NAME ?? "Casino Club"}!\n10 000 фишек на старте и 1 000 каждый день. Только виртуальные фишки — без покупок и вывода.`,
+            : command === "help"
+              ? "♠ Как играть в Casino Club\n\n🎁 На старте — 10 000 фишек. Бонус 1 000 доступен в профиле каждые 24 часа.\n\n♣ В покере можно создать комнату и пригласить друзей через Telegram. Правила и выплаты есть на экране каждой игры.\n\nПри выходе из приложения место за покерным столом освобождается автоматически; незавершенная раздача сначала рассчитывается.\n\nТолько виртуальные фишки — без покупок и вывода денег."
+              : command === "poker"
+                ? "♣ Покер с друзьями\n\nВыбери общий стол или создай свою комнату. Нажми «Пригласить в Telegram» и собери компанию до 6 игроков.\n\nТвои карты всегда перед тобой. Все ставки — виртуальные фишки."
+                : `♠ ${process.env.APP_NAME ?? "Casino Club"}\nИграй ради игры.\n\n♣ Blackjack со сплитом и покер с друзьями\n◉ Европейская рулетка\n🎰 Lucky Seven\n\n🎁 10 000 фишек на старте и 1 000 каждые 24 часа.\n\nТолько виртуальные фишки — без покупок, реальных ставок и вывода денег.`,
           reply_markup: {
             inline_keyboard: [
               [
                 {
-                  text: invite ? "♠ Открыть комнату" : "♠ Открыть казино",
+                  text: invite
+                    ? "♠ Открыть комнату"
+                    : command === "poker"
+                      ? "♣ Открыть покер"
+                      : "♠ Играть",
                   web_app: { url: launchUrl.href },
                 },
               ],
@@ -205,10 +217,15 @@ app.post("/api/bot/webhook", async (req, res) => {
   res.json({ ok: true });
 });
 app.use("/api", required, async (_req, _res, next) => {
+  _res.set("Cache-Control", "no-store");
   // Settle completed roulette wagers before any authenticated wallet read or
   // game action, even when the player returns on another page after going offline.
   await tickRoulette();
+  if (await tickPoker()) io.emit("refresh");
   next();
+});
+app.post("/api/poker/presence", async (req, res) => {
+  res.json(await pokerPresence(res.locals.user.id, req.body));
 });
 app.get("/api/me", async (_req, res) =>
   res.json(await profile(res.locals.user.id)),
@@ -247,7 +264,6 @@ app.post("/api/blackjack/:id", async (req, res) =>
   ),
 );
 app.get("/api/poker", async (_req, res) => {
-  if (serverless) await tickPoker();
   const [tables, me] = await Promise.all([
     pokerViews(res.locals.user.id),
     profile(res.locals.user.id),
@@ -255,7 +271,6 @@ app.get("/api/poker", async (_req, res) => {
   res.json({ tables, profile: me });
 });
 app.post("/api/poker", async (req, res) => {
-  if (serverless) await tickPoker();
   const data = await playPoker(res.locals.user.id, req.body);
   io.emit("refresh");
   res.json(data);
@@ -384,6 +399,28 @@ io.use(async (socket, next) => {
   }
 });
 io.on("connection", (socket) => {
+  // Keep old, already-open clients alive through the first rollout. New clients
+  // report visibility explicitly, so socket pongs must not override their away state.
+  if (!socket.handshake.auth.presenceId) {
+    const clientId = randomUUID();
+    let sequence = 0;
+    const legacyPresence = (mode: "active" | "close") => {
+      void pokerPresence(socket.data.userId, {
+        clientId,
+        sequence: ++sequence,
+        mode,
+      }).catch(() => console.error("Poker presence update failed"));
+    };
+    legacyPresence("active");
+    const packet = (p: { type: string }) => {
+      if (p.type === "pong") legacyPresence("active");
+    };
+    socket.conn.on("packet", packet);
+    socket.on("disconnect", () => {
+      socket.conn.off("packet", packet);
+      legacyPresence("close");
+    });
+  }
   let last = 0;
   socket.on("poker:command", async (payload, ack) => {
     if (typeof ack !== "function") return;

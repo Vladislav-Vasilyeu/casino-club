@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Card, PokerView } from "../../shared/types.js";
 import { compare, deck, evaluate, handNames } from "./cards.js";
 export type Player = {
+  presenceUntil?: number;
   id: string;
   name: string;
   seat: number;

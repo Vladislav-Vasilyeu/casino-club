@@ -4,6 +4,7 @@ import type { User } from "@prisma/client";
 import type { Profile } from "../shared/types.js";
 import { atomic, db, json, ledger, type Tx } from "./db.js";
 import { adminIds } from "./auth.js";
+import { POKER_LEASE_MS } from "./poker-presence.js";
 import {
   blackjackAction,
   blackjackCost,
@@ -357,6 +358,7 @@ export function playPoker(userId: string, input: unknown) {
           leaving: false,
           status: "Готов",
           initial: d.buyIn,
+          presenceUntil: Date.now() + POKER_LEASE_MS,
         });
         if (t.players.length >= 2 && !t.deadline)
           t.deadline = Date.now() + 5000;
@@ -369,6 +371,7 @@ export function playPoker(userId: string, input: unknown) {
           if (!live(t)) await removeLeaving(tx, t);
           t.version++;
         } else {
+          if (me.leaving) throw new Error("Выход из-за стола уже запланирован");
           if (d.version !== t.version)
             throw new Error("Состояние стола изменилось. Обновите действие");
           if (t.deadline && Date.now() > t.deadline)
@@ -419,8 +422,35 @@ export async function initializeTables(recoverActive = true) {
 export async function tickPoker(now = Date.now()): Promise<boolean> {
   return atomic(async (tx) => {
     let changed = false;
-    for (const t of await tableStates(tx)) {
+    const tables = await tableStates(tx);
+    const leases = await tx.pokerPresence.findMany({
+      where: {
+        userId: { in: tables.flatMap((t) => t.players.map((p) => p.id)) },
+      },
+    });
+    const onlineUntil = new Map<string, number>();
+    for (const row of leases)
+      onlineUntil.set(
+        row.userId,
+        Math.max(onlineUntil.get(row.userId) ?? 0, row.expiresAt.getTime()),
+      );
+    for (const t of tables) {
       let dirty = false;
+      for (const p of t.players) {
+        if (p.presenceUntil === undefined) {
+          // Seats from before presence tracking have no evidence of activity.
+          // Retire them once, instead of replaying new hands while nobody is here.
+          p.presenceUntil = now;
+          dirty = true;
+        }
+        const expiry = onlineUntil.get(p.id) ?? p.presenceUntil;
+        if (!p.leaving && expiry <= now) {
+          p.leaving = true;
+          p.status = "Вышел из приложения";
+          t.version++;
+          dirty = true;
+        }
+      }
       // Deadlines are absolute and stored in PostgreSQL. Catch up after a
       // serverless instance was suspended without granting extra turn time.
       // Bound the work so a long offline period cannot monopolize the lock.
@@ -428,14 +458,14 @@ export async function tickPoker(now = Date.now()): Promise<boolean> {
         const before = JSON.stringify(t);
         const version = t.version;
         if (live(t)) {
-          if (!t.deadline || now < t.deadline) break;
           const p = t.players.find((p) => p.id === t.turn)!;
+          if (!p?.leaving && (!t.deadline || now < t.deadline)) break;
           action(
             t,
             p.id,
-            p.bet === t.currentBet ? "check" : "fold",
+            p.leaving ? "fold" : p.bet === t.currentBet ? "check" : "fold",
             undefined,
-            t.deadline,
+            p.leaving ? now : t.deadline!,
           );
           await recordFinish(tx, t, true);
         } else {
@@ -472,6 +502,8 @@ export async function tickPoker(now = Date.now()): Promise<boolean> {
           if (t.version === version) t.version++;
           dirty = true;
         }
+        if (live(t) && t.players.find((p) => p.id === t.turn)?.leaving)
+          continue;
         if (!t.deadline || t.deadline > now) break;
       }
       if (dirty) {

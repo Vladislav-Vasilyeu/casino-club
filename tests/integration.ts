@@ -29,6 +29,8 @@ const {
 } = await import("../server/services.js");
 const { json } = await import("../server/db.js");
 const { start } = await import("../server/games/poker.js");
+const { pokerPresence, POKER_LEASE_MS, POKER_EXIT_GRACE_MS } =
+  await import("../server/poker-presence.js");
 const { rouletteState, rouletteCommand, tickRoulette } =
   await import("../server/roulette.js");
 import type { Table } from "../server/games/poker.js";
@@ -674,6 +676,302 @@ test("PostgreSQL: wallets, idempotency, games, tables and recovery", async (t) =
             code: d.table.inviteCode,
           }),
         );
+      },
+    );
+    await t.test(
+      "presence: closing one window preserves another; closing both refunds exactly once",
+      async () => {
+        const id = "presence-multi";
+        await db.user.create({ data: { id, name: id } });
+        await db.ledger.create({
+          data: { userId: id, amount: 10000, kind: "welcome", detail: "test" },
+        });
+        const room = (await playPoker(id, {
+          requestId: randomUUID(),
+          op: "create",
+          name: "Multi window",
+          big: 20,
+        })) as { table: import("../shared/types.js").PokerView };
+        const tableId = room.table.id;
+        const a = randomUUID(),
+          b = randomUUID(),
+          clock = Date.now();
+        await pokerPresence(
+          id,
+          { clientId: a, sequence: 1, mode: "active" },
+          clock,
+        );
+        await pokerPresence(
+          id,
+          { clientId: b, sequence: 1, mode: "active" },
+          clock,
+        );
+        await playPoker(id, {
+          requestId: randomUUID(),
+          op: "join",
+          tableId,
+          buyIn: 1000,
+        });
+        await pokerPresence(
+          id,
+          { clientId: a, sequence: 2, mode: "close" },
+          clock,
+        );
+        await tickPoker(clock + POKER_EXIT_GRACE_MS + 1);
+        assert.equal((await profile(id)).tableId, tableId);
+        await pokerPresence(
+          id,
+          { clientId: b, sequence: 2, mode: "close" },
+          clock + 10000,
+        );
+        await tickPoker(clock + 10000 + POKER_EXIT_GRACE_MS + 1);
+        assert.equal((await profile(id)).tableId, null);
+        assert.equal((await profile(id)).balance, 10000);
+        await tickPoker(clock + 20000);
+        assert.equal(
+          await db.ledger.count({
+            where: { userId: id, kind: "poker_cashout" },
+          }),
+          1,
+        );
+      },
+    );
+    await t.test(
+      "presence: resume supersedes delayed close; missing heartbeat expires a seat",
+      async () => {
+        const id = "presence-resume";
+        await db.user.create({ data: { id, name: id } });
+        await db.ledger.create({
+          data: { userId: id, amount: 10000, kind: "welcome", detail: "test" },
+        });
+        const room = (await playPoker(id, {
+          requestId: randomUUID(),
+          op: "create",
+          name: "Resume test",
+          big: 20,
+        })) as { table: import("../shared/types.js").PokerView };
+        const tableId = room.table.id;
+        const clientId = randomUUID(),
+          clock = Date.now();
+        await pokerPresence(
+          id,
+          { clientId, sequence: 1, mode: "active" },
+          clock,
+        );
+        await playPoker(id, {
+          requestId: randomUUID(),
+          op: "join",
+          tableId,
+          buyIn: 1000,
+        });
+        await pokerPresence(
+          id,
+          { clientId, sequence: 3, mode: "active" },
+          clock + 4000,
+        );
+        await pokerPresence(
+          id,
+          { clientId, sequence: 2, mode: "close" },
+          clock + 5000,
+        );
+        await tickPoker(clock + 10000);
+        assert.equal((await profile(id)).tableId, tableId);
+        await assert.rejects(
+          pokerPresence(
+            "a",
+            { clientId, sequence: 4, mode: "active" },
+            clock + 10000,
+          ),
+        );
+        await tickPoker(clock + 4000 + POKER_LEASE_MS + 1);
+        assert.equal((await profile(id)).tableId, null);
+        assert.equal((await profile(id)).balance, 10000);
+      },
+    );
+    await t.test(
+      "presence: all-in stays in the hand, then cashes out; disconnected seats never start another hand",
+      async () => {
+        const ids = [
+            "presence-allin",
+            "presence-opponent1",
+            "presence-opponent2",
+          ],
+          clock = Date.now();
+        const clients = ids.map(() => randomUUID());
+        for (let i = 0; i < ids.length; i++) {
+          await db.user.create({ data: { id: ids[i], name: ids[i] } });
+          await db.ledger.create({
+            data: {
+              userId: ids[i],
+              amount: 10000,
+              kind: "welcome",
+              detail: "test",
+            },
+          });
+          await pokerPresence(
+            ids[i],
+            { clientId: clients[i], sequence: 1, mode: "active" },
+            clock,
+          );
+        }
+        const created = (await playPoker(ids[0], {
+          requestId: randomUUID(),
+          op: "create",
+          name: "Presence test",
+          big: 20,
+        })) as { table: import("../shared/types.js").PokerView };
+        const tableId = created.table.id;
+        for (let i = 0; i < ids.length; i++) {
+          if (i)
+            await playPoker(ids[i], {
+              requestId: randomUUID(),
+              op: "invite",
+              code: created.table.inviteCode,
+            });
+          await playPoker(ids[i], {
+            requestId: randomUUID(),
+            op: "join",
+            tableId,
+            buyIn: i === 0 ? 400 : 1000,
+          });
+        }
+        await atomic(async (tx) => {
+          const row = await tx.pokerTable.findUniqueOrThrow({
+            where: { id: tableId },
+          });
+          const t = row.state as unknown as Table;
+          start(t, clock);
+          await tx.pokerTable.update({
+            where: { id: tableId },
+            data: { state: json(t) },
+          });
+        });
+        let v = (await pokerViews(ids[0])).find((t) => t.id === tableId)!;
+        assert.equal(v.turn, ids[0]);
+        await playPoker(ids[0], {
+          requestId: randomUUID(),
+          op: "action",
+          tableId,
+          version: v.version,
+          action: "raise",
+          raiseTo: 400,
+        });
+        await pokerPresence(
+          ids[0],
+          { clientId: clients[0], sequence: 2, mode: "close" },
+          clock,
+        );
+        await tickPoker(clock + POKER_EXIT_GRACE_MS + 1);
+        v = (await pokerViews(ids[0])).find((t) => t.id === tableId)!;
+        const absent = v.players.find((p) => p.id === ids[0])!;
+        assert.equal(absent.leaving, true);
+        assert.equal(absent.folded, false);
+        assert.equal(absent.stack, 0);
+        for (let i = 0; i < 20 && v.turn; i++) {
+          await playPoker(v.turn, {
+            requestId: randomUUID(),
+            op: "action",
+            tableId,
+            version: v.version,
+            action:
+              v.players.find((p) => p.id === v.turn)!.bet < v.currentBet
+                ? "call"
+                : "check",
+          });
+          v = (await pokerViews(v.turn)).find((t) => t.id === tableId)!;
+        }
+        assert.equal(v.phase, "showdown");
+        await tickPoker(clock + POKER_EXIT_GRACE_MS + 1);
+        assert.equal((await profile(ids[0])).tableId, null);
+        await tickPoker(clock + POKER_LEASE_MS + 1);
+        for (const id of ids) assert.equal((await profile(id)).tableId, null);
+        const total = await db.user.aggregate({
+          where: { id: { in: ids } },
+          _sum: { balance: true },
+        });
+        assert.equal(total._sum.balance, 30000);
+        for (const id of ids)
+          assert.equal(
+            await db.ledger.count({
+              where: { userId: id, kind: "poker_cashout" },
+            }),
+            1,
+          );
+        await playPoker(ids[0], {
+          requestId: randomUUID(),
+          op: "close",
+          tableId,
+        });
+      },
+    );
+    await t.test(
+      "presence: legacy disconnected players fold and cash out without starting another hand",
+      async () => {
+        const ids = ["presence-legacy1", "presence-legacy2"],
+          clock = Date.now();
+        for (const id of ids) {
+          await db.user.create({ data: { id, name: id } });
+          await db.ledger.create({
+            data: {
+              userId: id,
+              amount: 10000,
+              kind: "welcome",
+              detail: "test",
+            },
+          });
+        }
+        const room = (await playPoker(ids[0], {
+          requestId: randomUUID(),
+          op: "create",
+          name: "Legacy exit",
+          big: 20,
+        })) as { table: import("../shared/types.js").PokerView };
+        const tableId = room.table.id;
+        await playPoker(ids[1], {
+          requestId: randomUUID(),
+          op: "invite",
+          code: room.table.inviteCode,
+        });
+        for (const id of ids)
+          await playPoker(id, {
+            requestId: randomUUID(),
+            op: "join",
+            tableId,
+            buyIn: 1000,
+          });
+        let handId: string | null = null;
+        await atomic(async (tx) => {
+          const row = await tx.pokerTable.findUniqueOrThrow({
+            where: { id: tableId },
+          });
+          const t = row.state as unknown as Table;
+          for (const p of t.players) delete p.presenceUntil;
+          start(t, clock);
+          handId = t.handId;
+          await tx.pokerTable.update({
+            where: { id: tableId },
+            data: { state: json(t) },
+          });
+        });
+        await tickPoker(clock); // Old seats without presence are retired once.
+        await tickPoker(clock + 1);
+        for (const id of ids) assert.equal((await profile(id)).tableId, null);
+        await tickPoker(clock + 120000);
+        const v = (await pokerViews(ids[0])).find((t) => t.id === tableId)!;
+        assert.equal(v.handId, handId);
+        assert.equal(v.players.length, 0);
+        const total = await db.user.aggregate({
+          where: { id: { in: ids } },
+          _sum: { balance: true },
+        });
+        assert.equal(total._sum.balance, 20000);
+        for (const id of ids)
+          assert.equal(
+            await db.ledger.count({
+              where: { userId: id, kind: "poker_cashout" },
+            }),
+            1,
+          );
       },
     );
     await t.test("ledger totals equal wallet balances", async () => {

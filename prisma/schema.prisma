@@ -19,6 +19,7 @@ model User {
   games       Game[]
   requests    Request[]
   rouletteWagers RouletteWager[]
+  pokerPresences PokerPresence[]
 }
 model Ledger {
   id        String   @id @default(uuid())
@@ -58,6 +59,14 @@ model Request {
 model PokerTable {
   id        String @id
   state     Json
+}
+model PokerPresence {
+  clientId String @id
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sequence Int
+  expiresAt DateTime
+  @@index([userId, expiresAt])
 }
 model Setting {
   key       String @id

@@ -17,7 +17,7 @@ import {
   X,
 } from "lucide-react";
 import type { LedgerRow, Profile } from "../shared/types";
-import { api, fmt, setSession, socket, uid } from "./api";
+import { api, fmt, setSession, socket, uid, reportPresence } from "./api";
 import { SlotsPage } from "./SoloPages";
 import { BlackjackPage } from "./BlackjackPage";
 import { PokerPage } from "./PokerPage";
@@ -32,6 +32,9 @@ declare global {
         setHeaderColor: (c: string) => void;
         setBackgroundColor: (c: string) => void;
         openTelegramLink?: (url: string) => void;
+        isActive?: boolean;
+        onEvent?: (event: string, handler: () => void) => void;
+        offEvent?: (event: string, handler: () => void) => void;
       };
     };
   }
@@ -81,7 +84,7 @@ export function App() {
   const [page, setPage] = useState<Page>(() =>
     /^[a-f0-9]{24}$/.test(
       new URLSearchParams(location.search).get("room") ?? "",
-    )
+    ) || new URLSearchParams(location.search).get("game") === "poker"
       ? "poker"
       : "lobby",
   );
@@ -159,6 +162,50 @@ export function App() {
       socket.off("refresh", refresh);
       socket.off("roulette:refresh", refresh);
       window.removeEventListener("focus", refresh);
+    };
+  }, [me?.id]);
+  useEffect(() => {
+    if (!me?.id) return;
+    const tg = window.Telegram?.WebApp;
+    let telegramActive = tg?.isActive !== false;
+    let closing = false;
+    const isHere = () =>
+      !closing && telegramActive && document.visibilityState === "visible";
+    const report = () => {
+      void reportPresence(isHere() ? "active" : "away").catch(() => {});
+    };
+    const onHide = () => {
+      closing = true;
+      void reportPresence("close").catch(() => {});
+    };
+    const onShow = () => {
+      closing = false;
+      report();
+    };
+    const onActivate = () => {
+      telegramActive = true;
+      report();
+    };
+    const onDeactivate = () => {
+      telegramActive = false;
+      report();
+    };
+    report();
+    const timer = setInterval(() => {
+      if (isHere()) report();
+    }, 10_000);
+    document.addEventListener("visibilitychange", report);
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("pageshow", onShow);
+    tg?.onEvent?.("activated", onActivate);
+    tg?.onEvent?.("deactivated", onDeactivate);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", report);
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("pageshow", onShow);
+      tg?.offEvent?.("activated", onActivate);
+      tg?.offEvent?.("deactivated", onDeactivate);
     };
   }, [me?.id]);
   const go = (next: Page) => {
