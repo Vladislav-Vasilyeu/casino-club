@@ -1,0 +1,5 @@
+# Replace casino.example.com with your domain; run Caddy on the host.
+casino.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:3001
+}

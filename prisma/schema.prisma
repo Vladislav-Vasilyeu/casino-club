@@ -1,0 +1,95 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+model User {
+  id          String   @id
+  name        String
+  username    String?
+  photo       String?
+  balance     Int      @default(10000)
+  blocked     Boolean  @default(false)
+  bonusAt     DateTime?
+  createdAt   DateTime @default(now())
+  ledger      Ledger[]
+  sessions    Session[]
+  games       Game[]
+  requests    Request[]
+  rouletteWagers RouletteWager[]
+}
+model Ledger {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  amount    Int
+  kind      String
+  detail    String
+  createdAt DateTime @default(now())
+  @@index([userId, createdAt])
+}
+model Session {
+  token     String   @id
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  expiresAt DateTime
+}
+model Game {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  kind      String
+  active    Boolean  @default(true)
+  state     Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([userId, active])
+}
+model Request {
+  id        String
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  response  Json
+  createdAt DateTime @default(now())
+  @@id([userId, id])
+}
+model PokerTable {
+  id        String @id
+  state     Json
+}
+model Setting {
+  key       String @id
+  value     String
+}
+model Audit {
+  id        String @id @default(uuid())
+  actor     String
+  action    String
+  createdAt DateTime @default(now())
+}
+model RouletteRound {
+  id String @id @default(uuid())
+  opensAt DateTime @unique
+  closesAt DateTime
+  revealAt DateTime
+  endsAt DateTime
+  number Int
+  settled Boolean @default(false)
+  wagers RouletteWager[]
+  @@index([revealAt])
+}
+model RouletteWager {
+  id String @id @default(uuid())
+  userId String
+  user User @relation(fields:[userId],references:[id])
+  roundId String
+  round RouletteRound @relation(fields:[roundId],references:[id])
+  bets Json
+  stake Int
+  payout Int?
+  createdAt DateTime @default(now())
+  @@unique([roundId,userId])
+  @@index([userId,createdAt])
+}

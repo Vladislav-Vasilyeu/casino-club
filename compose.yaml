@@ -1,0 +1,38 @@
+name: casino-club
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: casino
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-casino_local}
+      POSTGRES_DB: casino
+    ports:
+      - "127.0.0.1:5439:5432"
+    volumes:
+      - casino_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U casino -d casino"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  app:
+    profiles: [full]
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://casino:${POSTGRES_PASSWORD:-casino_local}@db:5432/casino?schema=public
+      PORT: 3001
+      HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+volumes:
+  casino_data:
