@@ -17,6 +17,9 @@ export type Player = {
   initial: number;
 };
 export type Table = {
+  ownerId?: string;
+  inviteCode?: string;
+  members?: string[];
   id: string;
   name: string;
   small: number;
@@ -279,6 +282,12 @@ export function view(t: Table, id: string): PokerView {
   const me = t.players.find((p) => p.id === id);
   const active = live(t);
   return {
+    custom: !!t.ownerId,
+    ownerId: t.ownerId ?? null,
+    inviteCode: t.inviteCode ?? null,
+    inviteUrl: t.inviteCode
+      ? `https://t.me/${process.env.BOT_USERNAME || "moneu_casino_bot"}?start=poker_${t.inviteCode}`
+      : null,
     id: t.id,
     name: t.name,
     small: t.small,

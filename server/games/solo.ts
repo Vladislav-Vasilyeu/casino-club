@@ -12,6 +12,13 @@ import type {
   RouletteResult,
 } from "../../shared/types.js";
 import { deck, score } from "./cards.js";
+export type BlackjackHand = {
+  cards: Card[];
+  bet: number;
+  done: boolean;
+  result: string;
+  payout: number;
+};
 export type Blackjack = {
   player: Card[];
   dealer: Card[];
@@ -20,7 +27,80 @@ export type Blackjack = {
   active: boolean;
   result: string;
   payout: number;
+  hands?: BlackjackHand[];
+  currentHand?: number;
+  split?: boolean;
 };
+function hands(g: Blackjack): BlackjackHand[] {
+  return (g.hands ??= [
+    {
+      cards: g.player,
+      bet: g.bet,
+      done: !g.active,
+      result: g.result,
+      payout: g.payout,
+    },
+  ]);
+}
+function current(g: Blackjack) {
+  return hands(g)[g.currentHand ?? 0];
+}
+const value = (c: Card) => (c.rank === 14 ? 11 : Math.min(10, c.rank));
+function sync(g: Blackjack) {
+  g.player = current(g).cards;
+  g.bet = hands(g).reduce((sum, h) => sum + h.bet, 0);
+}
+export function canSplit(g: Blackjack) {
+  const h = current(g);
+  return (
+    g.active &&
+    !g.split &&
+    h.cards.length === 2 &&
+    value(h.cards[0]) === value(h.cards[1])
+  );
+}
+export function blackjackCost(
+  g: Blackjack,
+  action: "hit" | "stand" | "double" | "split",
+) {
+  if (!g.active) throw new Error("Раздача завершена");
+  const h = current(g);
+  if (action === "split" && !canSplit(g))
+    throw new Error("Разделить можно только начальную пару равной стоимости");
+  if (action === "double" && h.cards.length !== 2)
+    throw new Error("Удвоение доступно только первым действием руки");
+  return action === "double" || action === "split" ? h.bet : 0;
+}
+function finish(g: Blackjack) {
+  if (hands(g).some((h) => score(h.cards) <= 21))
+    while (score(g.dealer) < 17) g.dealer.push(g.deck.pop()!);
+  const d = score(g.dealer);
+  for (const h of hands(g)) {
+    const p = score(h.cards);
+    h.done = true;
+    h.payout = p > 21 ? 0 : d > 21 || p > d ? h.bet * 2 : p === d ? h.bet : 0;
+    h.result =
+      p > 21
+        ? "Перебор"
+        : h.payout > h.bet
+          ? "Победа"
+          : h.payout === h.bet
+            ? "Ничья"
+            : "Дилер победил";
+  }
+  g.active = false;
+  g.payout = hands(g).reduce((s, h) => s + h.payout, 0);
+  g.result = g.split ? "Обе руки разыграны" : current(g).result;
+  sync(g);
+}
+function advance(g: Blackjack) {
+  const next = hands(g).findIndex((h) => !h.done);
+  if (next === -1) finish(g);
+  else {
+    g.currentHand = next;
+    sync(g);
+  }
+}
 export function newBlackjack(bet: number, shoe = deck(6)): Blackjack {
   const g: Blackjack = {
     player: [shoe.pop()!, shoe.pop()!],
@@ -39,48 +119,55 @@ export function newBlackjack(bet: number, shoe = deck(6)): Blackjack {
     g.result =
       p === 21 ? (d === 21 ? "Ничья" : "Blackjack!") : "Blackjack у дилера";
   }
+  hands(g);
   return g;
 }
 export function blackjackAction(
   g: Blackjack,
-  action: "hit" | "stand" | "double",
+  action: "hit" | "stand" | "double" | "split",
 ): void {
-  if (!g.active) throw new Error("Раздача завершена");
-  if (action === "double") {
-    if (g.player.length !== 2)
-      throw new Error("Удвоение доступно только первым действием");
-    g.bet *= 2;
-  }
-  if (action !== "stand") g.player.push(g.deck.pop()!);
-  if (score(g.player) > 21) {
-    g.active = false;
-    g.result = "Перебор";
+  blackjackCost(g, action);
+  const h = current(g);
+  if (action === "split") {
+    g.split = true;
+    const aces = h.cards[0].rank === 14;
+    g.hands = h.cards.map((c) => ({
+      cards: [c, g.deck.pop()!],
+      bet: h.bet,
+      done: false,
+      result: "",
+      payout: 0,
+    }));
+    for (const hand of g.hands) hand.done = aces || score(hand.cards) === 21;
+    advance(g);
     return;
   }
-  if (action === "hit" && score(g.player) < 21) return;
-  while (score(g.dealer) < 17) g.dealer.push(g.deck.pop()!);
-  const p = score(g.player),
-    d = score(g.dealer);
-  g.active = false;
-  g.payout = d > 21 || p > d ? g.bet * 2 : p === d ? g.bet : 0;
-  g.result =
-    g.payout === g.bet * 2
-      ? "Вы победили"
-      : g.payout === g.bet
-        ? "Ничья"
-        : "Дилер победил";
+  if (action === "double") h.bet *= 2;
+  if (action !== "stand") h.cards.push(g.deck.pop()!);
+  h.done = action !== "hit" || score(h.cards) >= 21;
+  if (score(h.cards) > 21) h.result = "Перебор";
+  sync(g);
+  if (h.done) advance(g);
 }
 export function blackjackView(id: string, g: Blackjack): BJView {
+  const hs = hands(g);
   return {
     id,
-    player: g.player,
+    player: current(g).cards,
     dealer: g.active ? [g.dealer[0], null] : g.dealer,
     bet: g.bet,
     active: g.active,
     result: g.result,
     payout: g.payout,
-    canDouble: g.active && g.player.length === 2,
-    total: score(g.player),
+    canDouble: g.active && current(g).cards.length === 2,
+    canSplit: canSplit(g),
+    total: score(current(g).cards),
+    hands: hs.map((h) => ({ ...h, total: score(h.cards) })),
+    currentHand: g.currentHand ?? 0,
+    dealerTotal: score(g.active ? [g.dealer[0]] : g.dealer),
+    cardsRemaining: g.deck.length,
+    decks: 6,
+    actionBet: current(g).bet,
   };
 }
 export const RED = RED_NUMBERS;

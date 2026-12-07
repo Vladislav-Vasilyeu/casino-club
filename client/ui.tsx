@@ -5,13 +5,16 @@ export const rank = (r: number) =>
 export function Card({
   card,
   small = false,
+  delay = 0,
 }: {
   card: CardType | null;
   small?: boolean;
+  delay?: number;
 }) {
   return (
     <div
       className={`playing-card ${small ? "small" : ""} ${!card ? "back" : card.suit === 1 || card.suit === 2 ? "red" : ""}`}
+      style={{ animationDelay: `${delay}ms` }}
       aria-label={
         card ? `${rank(card.rank)} ${suits[card.suit]}` : "Закрытая карта"
       }

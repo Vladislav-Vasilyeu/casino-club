@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { User } from "@prisma/client";
 import type { Profile } from "../shared/types.js";
@@ -6,6 +6,7 @@ import { atomic, db, json, ledger, type Tx } from "./db.js";
 import { adminIds } from "./auth.js";
 import {
   blackjackAction,
+  blackjackCost,
   blackjackView,
   newBlackjack,
   slots,
@@ -40,9 +41,21 @@ export const soloSchema = z.discriminatedUnion("kind", [
 ]);
 export const bjSchema = z.object({
   requestId,
-  action: z.enum(["hit", "stand", "double"]),
+  action: z.enum(["hit", "stand", "double", "split"]),
 });
 export const pokerSchema = z.discriminatedUnion("op", [
+  z.object({
+    requestId,
+    op: z.literal("create"),
+    name: z.string().trim().min(2).max(32),
+    big: z.union([z.literal(20), z.literal(100), z.literal(500)]),
+  }),
+  z.object({
+    requestId,
+    op: z.literal("invite"),
+    code: z.string().regex(/^[a-f0-9]{24}$/),
+  }),
+  z.object({ requestId, op: z.literal("close"), tableId: z.string().max(30) }),
   z.object({
     requestId,
     op: z.literal("join"),
@@ -186,8 +199,17 @@ export function playBlackjack(userId: string, gameId: string, input: unknown) {
       });
       if (!game) throw new Error("Нет активной раздачи");
       const state = game.state as unknown as Blackjack;
-      if (data.action === "double")
-        await ledger(tx, userId, -state.bet, "blackjack", "Удвоение ставки");
+      const cost = blackjackCost(state, data.action);
+      if (cost)
+        await ledger(
+          tx,
+          userId,
+          -cost,
+          "blackjack",
+          data.action === "split"
+            ? "Сплит: вторая рука"
+            : "Удвоение ставки руки",
+        );
       blackjackAction(state, data.action);
       if (state.payout)
         await ledger(tx, userId, state.payout, "blackjack", state.result);
@@ -238,6 +260,13 @@ async function removeLeaving(tx: Tx, t: Table) {
 }
 export async function pokerViews(userId: string) {
   return (await tableStates(db))
+    .filter(
+      (t) =>
+        !t.ownerId ||
+        t.ownerId === userId ||
+        t.members?.includes(userId) ||
+        t.players.some((p) => p.id === userId),
+    )
     .sort((a, b) => a.big - b.big)
     .map((t) => view(t, userId));
 }
@@ -248,9 +277,54 @@ export function playPoker(userId: string, input: unknown) {
     d.requestId,
     { scope: "poker", ...d },
     async (tx, u) => {
+      if (d.op === "create") {
+        if (u.blocked) throw new Error("Аккаунт заблокирован");
+        await canStart(tx);
+        const existing = (await tableStates(tx)).filter(
+          (t) => t.ownerId === userId,
+        );
+        if (existing.length >= 5)
+          throw new Error("Можно создать до пяти комнат");
+        const id = `room-${randomBytes(10).toString("hex")}`;
+        const t = newTable(id, d.big / 2, d.big);
+        t.name = d.name;
+        t.ownerId = userId;
+        t.inviteCode = randomBytes(12).toString("hex");
+        t.members = [userId];
+        await tx.pokerTable.create({ data: { id, state: json(t) } });
+        return { table: view(t, userId), profile: await profile(userId, tx) };
+      }
+      if (d.op === "invite") {
+        if (u.blocked) throw new Error("Аккаунт заблокирован");
+        const t = (await tableStates(tx)).find((t) => t.inviteCode === d.code);
+        if (!t) throw new Error("Приглашение не найдено");
+        t.members = [...new Set([...(t.members ?? []), userId])];
+        t.version++;
+        await save(tx, t);
+        return { table: view(t, userId), profile: await profile(userId, tx) };
+      }
       const row = await tx.pokerTable.findUnique({ where: { id: d.tableId } });
       if (!row) throw new Error("Стол не найден");
       const t = row.state as unknown as Table;
+      if (
+        t.ownerId &&
+        t.ownerId !== userId &&
+        !t.members?.includes(userId) &&
+        !t.players.some((p) => p.id === userId)
+      )
+        throw new Error("Для этой комнаты нужно приглашение");
+      if (d.op === "close") {
+        if (t.ownerId !== userId)
+          throw new Error("Закрыть комнату может только создатель");
+        if (t.players.length || live(t))
+          throw new Error("Сначала все игроки должны выйти из комнаты");
+        await tx.pokerTable.delete({ where: { id: t.id } });
+        return {
+          table: view(t, userId),
+          closed: true,
+          profile: await profile(userId, tx),
+        };
+      }
       if (d.op === "join") {
         if (u.blocked) throw new Error("Аккаунт заблокирован");
         await canStart(tx);
@@ -322,8 +396,9 @@ export async function initializeTables(recoverActive = true) {
         await tx.pokerTable.create({
           data: { id, state: json(newTable(id, small, big)) },
         });
-      else if (recoverActive) {
-        const t = row.state as unknown as Table;
+    }
+    if (recoverActive) {
+      for (const t of await tableStates(tx)) {
         if (live(t)) {
           recover(t);
           for (const p of t.players)

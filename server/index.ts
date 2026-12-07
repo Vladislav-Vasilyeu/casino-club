@@ -170,6 +170,11 @@ app.post("/api/bot/webhook", async (req, res) => {
     /^\/start(?:@\w+)?(?:\s|$)/.test(message.text) &&
     message.chat?.type === "private"
   ) {
+    const invite = message.text.match(
+      /^\/start(?:@\w+)?\s+poker_([a-f0-9]{24})\s*$/,
+    )?.[1];
+    const launchUrl = new URL(publicUrl);
+    if (invite) launchUrl.searchParams.set("room", invite);
     const response = await fetch(
       `https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`,
       {
@@ -177,13 +182,15 @@ app.post("/api/bot/webhook", async (req, res) => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chat_id: message.chat.id,
-          text: `Добро пожаловать в ${process.env.APP_NAME ?? "Casino Club"}!\n10 000 фишек на старте и 1 000 каждый день. Только виртуальные фишки — без покупок и вывода.`,
+          text: invite
+            ? "Тебя пригласили за покерный стол. Открой комнату и займи свободное место."
+            : `Добро пожаловать в ${process.env.APP_NAME ?? "Casino Club"}!\n10 000 фишек на старте и 1 000 каждый день. Только виртуальные фишки — без покупок и вывода.`,
           reply_markup: {
             inline_keyboard: [
               [
                 {
-                  text: "♠ Открыть казино",
-                  web_app: { url: publicUrl },
+                  text: invite ? "♠ Открыть комнату" : "♠ Открыть казино",
+                  web_app: { url: launchUrl.href },
                 },
               ],
             ],

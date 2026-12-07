@@ -18,7 +18,8 @@ import {
 } from "lucide-react";
 import type { LedgerRow, Profile } from "../shared/types";
 import { api, fmt, setSession, socket, uid } from "./api";
-import { BlackjackPage, SlotsPage } from "./SoloPages";
+import { SlotsPage } from "./SoloPages";
+import { BlackjackPage } from "./BlackjackPage";
 import { PokerPage } from "./PokerPage";
 import { Card, Chip, Empty } from "./ui";
 declare global {
@@ -30,6 +31,7 @@ declare global {
         expand: () => void;
         setHeaderColor: (c: string) => void;
         setBackgroundColor: (c: string) => void;
+        openTelegramLink?: (url: string) => void;
       };
     };
   }
@@ -76,7 +78,13 @@ const games = [
 export function App() {
   const [config, setConfig] = useState<Config>();
   const [me, setMe] = useState<Profile>();
-  const [page, setPage] = useState<Page>("lobby");
+  const [page, setPage] = useState<Page>(() =>
+    /^[a-f0-9]{24}$/.test(
+      new URLSearchParams(location.search).get("room") ?? "",
+    )
+      ? "poker"
+      : "lobby",
+  );
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState("");

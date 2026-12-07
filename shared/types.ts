@@ -27,6 +27,20 @@ export type BJView = {
   result: string;
   payout: number;
   canDouble: boolean;
+  canSplit: boolean;
+  hands: {
+    cards: Card[];
+    bet: number;
+    done: boolean;
+    result: string;
+    payout: number;
+    total: number;
+  }[];
+  currentHand: number;
+  dealerTotal: number;
+  cardsRemaining: number;
+  decks: number;
+  actionBet: number;
   total: number;
 };
 export type PokerPlayerView = {
@@ -42,6 +56,10 @@ export type PokerPlayerView = {
   status: string;
 };
 export type PokerView = {
+  custom: boolean;
+  ownerId: string | null;
+  inviteCode: string | null;
+  inviteUrl: string | null;
   id: string;
   name: string;
   small: number;

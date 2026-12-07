@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowRight, Clock3, LogOut, Users } from "lucide-react";
+import {
+  ArrowRight,
+  Clock3,
+  LogOut,
+  Users,
+  Plus,
+  Share2,
+  Copy,
+  LockKeyhole,
+} from "lucide-react";
 import type { PokerView, Profile } from "../shared/types";
 import { api, fmt, pokerCommand, socket, uid, type Update } from "./api";
 import { Card, Empty, Rules } from "./ui";
@@ -20,6 +29,10 @@ export function PokerPage({ me, update, notify }: Props) {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [connected, setConnected] = useState(socket.connected);
+  const [creating, setCreating] = useState(false);
+  const [roomName, setRoomName] = useState("Вечер с друзьями");
+  const [roomBig, setRoomBig] = useState(20);
+  const inviteStarted = useRef(false);
   const lock = useRef(false);
   const refresh = useCallback(async () => {
     try {
@@ -34,6 +47,29 @@ export function PokerPage({ me, update, notify }: Props) {
     } catch (e) {
       notify((e as Error).message);
     }
+  }, [notify, update]);
+  useEffect(() => {
+    const code = new URLSearchParams(location.search).get("room");
+    if (!code || !/^[a-f0-9]{24}$/.test(code) || inviteStarted.current) return;
+    inviteStarted.current = true;
+    pokerCommand<{ table: PokerView; profile: Profile }>({
+      requestId: uid(),
+      op: "invite",
+      code,
+    })
+      .then((d) => {
+        setTables((old) => [
+          ...old.filter((t) => t.id !== d.table.id),
+          d.table,
+        ]);
+        setTableId(d.table.id);
+        setBuyIn(d.table.big * 50);
+        update(d.profile);
+        const url = new URL(location.href);
+        url.searchParams.delete("room");
+        history.replaceState(null, "", url);
+      })
+      .catch((e) => notify(e.message));
   }, [notify, update]);
   useEffect(() => {
     void refresh();
@@ -77,15 +113,30 @@ export function PokerPage({ me, update, notify }: Props) {
     lock.current = true;
     setBusy(true);
     try {
-      const d = await pokerCommand<{ table: PokerView; profile: Profile }>({
+      const d = await pokerCommand<{
+        table: PokerView;
+        profile: Profile;
+        closed?: boolean;
+      }>({
         requestId: uid(),
         ...body,
       });
       setTables((old) =>
-        old.map((t) =>
-          t.id === d.table.id && t.version <= d.table.version ? d.table : t,
-        ),
+        d.closed
+          ? old.filter((t) => t.id !== d.table.id)
+          : [
+              ...old.filter((t) => t.id !== d.table.id),
+              old.find(
+                (t) => t.id === d.table.id && t.version > d.table.version,
+              ) ?? d.table,
+            ],
       );
+      if (d.closed) setTableId(null);
+      if ((body as { op: string }).op === "create") {
+        setTableId(d.table.id);
+        setBuyIn(d.table.big * 50);
+        setCreating(false);
+      }
       update(d.profile);
     } catch (e) {
       notify((e as Error).message);
@@ -126,7 +177,9 @@ export function PokerPage({ me, update, notify }: Props) {
               setBuyIn(t.big * 50);
             }}
           >
-            <span className="table-symbol">♠</span>
+            <span className="table-symbol">
+              {t.custom ? <LockKeyhole size={20} /> : "♠"}
+            </span>
             <div>
               <h3>{t.name}</h3>
               <span>
@@ -140,6 +193,58 @@ export function PokerPage({ me, update, notify }: Props) {
           </button>
         ))}
       </section>
+      <div className="room-toolbar">
+        <span className="muted">Общие столы и твои комнаты</span>
+        <button
+          className="secondary"
+          onClick={() => setCreating((v) => !v)}
+          aria-expanded={creating}
+        >
+          <Plus size={16} />
+          Создать комнату
+        </button>
+      </div>
+      {creating ? (
+        <form
+          className="panel room-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void command({ op: "create", name: roomName, big: roomBig });
+          }}
+        >
+          <label className="field">
+            Название комнаты
+            <input
+              value={roomName}
+              onChange={(e) => setRoomName(e.target.value)}
+              minLength={2}
+              maxLength={32}
+              required
+            />
+          </label>
+          <label className="field">
+            Блайнды
+            <select
+              value={roomBig}
+              onChange={(e) => setRoomBig(Number(e.target.value))}
+            >
+              <option value={20}>10 / 20</option>
+              <option value={100}>50 / 100</option>
+              <option value={500}>250 / 500</option>
+            </select>
+          </label>
+          <p className="muted">
+            До 6 игроков. Вход по ссылке-приглашению. Фишки списываются только
+            при посадке за стол.
+          </p>
+          <button
+            className="primary"
+            disabled={busy || me.blocked || roomName.trim().length < 2}
+          >
+            Создать комнату
+          </button>
+        </form>
+      ) : null}
       {!table ? (
         <Empty>Выбери стол, чтобы присоединиться или посмотреть игру.</Empty>
       ) : (
@@ -150,13 +255,64 @@ export function PokerPage({ me, update, notify }: Props) {
               {phases[table.phase]} · {table.small}/{table.big}
             </span>
           </div>
+          {table.inviteUrl ? (
+            <div className="room-invite panel">
+              <div>
+                <LockKeyhole size={17} />
+                <span>
+                  Своя компания<small>Пригласи друзей в эту комнату</small>
+                </span>
+              </div>
+              <button
+                className="secondary"
+                onClick={() => {
+                  const share = `https://t.me/share/url?url=${encodeURIComponent(table.inviteUrl!)}&text=${encodeURIComponent(`Заходи в покер: ${table.name}`)}`;
+                  if (window.Telegram?.WebApp.openTelegramLink)
+                    window.Telegram.WebApp.openTelegramLink(share);
+                  else window.open(share, "_blank", "noopener,noreferrer");
+                }}
+              >
+                <Share2 size={16} />
+                Пригласить в Telegram
+              </button>
+              <button
+                className="text-button"
+                onClick={() =>
+                  navigator.clipboard
+                    .writeText(table.inviteUrl!)
+                    .then(() => notify("Ссылка скопирована"))
+                    .catch(() => notify(table.inviteUrl!))
+                }
+              >
+                <Copy size={15} />
+                Скопировать ссылку
+              </button>
+              {table.ownerId === me.id ? (
+                <button
+                  className="text-button danger"
+                  disabled={busy || table.players.length > 0}
+                  onClick={() => command({ op: "close", tableId: table.id })}
+                >
+                  Закрыть пустую комнату
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           <section className="felt poker-table">
             <div className="poker-board">
+              <div className="poker-table-mark">
+                ♠ CLUB TABLE<small>NO LIMIT · TEXAS HOLD’EM</small>
+              </div>
               <span className="eyebrow">{phases[table.phase]}</span>
               <div className="community-cards">
                 {Array.from({ length: 5 }, (_, i) =>
                   table.board[i] ? (
-                    <Card card={table.board[i]} small key={i} />
+                    <Card
+                      card={table.board[i]}
+                      small
+                      key={`${table.handId}-${i}`}
+                      delay={i < 3 ? i * 180 : 0}
+                    />
                   ) : (
                     <div className="card-slot" key={i}>
                       ♠
@@ -181,17 +337,23 @@ export function PokerPage({ me, update, notify }: Props) {
             </div>
             <div className="poker-seats">
               {Array.from({ length: 6 }, (_, seat) => {
-                const p = table.players.find((p) => p.seat === seat);
+                const actualSeat = (seat + (player?.seat ?? 0)) % 6;
+                const p = table.players.find((p) => p.seat === actualSeat);
                 return (
                   <div
-                    className={`poker-seat seat-${seat} ${p?.id === table.turn ? "on-turn" : ""} ${p?.folded ? "folded" : ""}`}
-                    key={seat}
+                    className={`poker-seat seat-${seat} ${p?.id === me.id ? "hero-seat" : ""} ${p?.id === table.turn ? "on-turn" : ""} ${p?.folded ? "folded" : ""}`}
+                    key={actualSeat}
                   >
                     {p ? (
                       <>
                         <div className="seat-cards">
                           {p.cards.map((c, i) => (
-                            <Card key={i} card={c} small />
+                            <Card
+                              key={`${table.handId}-${p.id}-${i}-${c ? "face" : "back"}`}
+                              card={c}
+                              small
+                              delay={i * 220 + seat * 70}
+                            />
                           ))}
                         </div>
                         <div className="seat-body">
@@ -205,7 +367,7 @@ export function PokerPage({ me, update, notify }: Props) {
                             </b>
                             <strong>{fmt(p.stack)}</strong>
                           </div>
-                          {table.dealer === seat ? (
+                          {table.dealer === actualSeat ? (
                             <span className="dealer-button" title="Дилер">
                               D
                             </span>
@@ -344,6 +506,12 @@ export function PokerPage({ me, update, notify }: Props) {
         </>
       )}
       <Rules>
+        <p>
+          Создай свою комнату, выбери блайнды и нажми «Пригласить в Telegram».
+          Друг откроет бота по ссылке, нажмет «Открыть комнату» и выберет сумму
+          входа. У аккаунта может быть до пяти комнат. Создатель может закрыть
+          пустую комнату; старая ссылка после этого перестанет работать.
+        </p>
         <p>
           No-Limit Texas Hold’em, 2–6 игроков, без комиссии. Две личные и пять
           общих карт: побеждает лучшая комбинация из пяти. Вход — 20–100 больших

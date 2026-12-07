@@ -107,7 +107,7 @@ test("blackjack bust loses stake; pushing returns it", () => {
   blackjackAction(g, "hit");
   assert.equal(g.payout, 0);
   assert.equal(g.active, false);
-  const h = { ...g, player: cards([10, 7]), active: true };
+  const h = { ...g, hands: undefined, player: cards([10, 7]), active: true };
   blackjackAction(h, "stand");
   assert.equal(h.payout, 100);
 });

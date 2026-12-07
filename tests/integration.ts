@@ -492,6 +492,190 @@ test("PostgreSQL: wallets, idempotency, games, tables and recovery", async (t) =
         );
       },
     );
+    await t.test(
+      "split persists two hands, debits once on retry and pays only once after both",
+      async () => {
+        await db.user.create({ data: { id: "split-test", name: "Split" } });
+        await db.ledger.create({
+          data: {
+            userId: "split-test",
+            amount: 10000,
+            kind: "welcome",
+            detail: "test",
+          },
+        });
+        await atomic((tx) =>
+          ledger(tx, "split-test", -100, "blackjack", "test stake"),
+        );
+        const card = (rank: number) => ({ rank, suit: 0 });
+        const saved = await db.game.create({
+          data: {
+            userId: "split-test",
+            kind: "blackjack",
+            state: json({
+              player: [card(8), card(8)],
+              dealer: [card(10), card(7)],
+              deck: [card(3), card(2), card(10)],
+              bet: 100,
+              active: true,
+              payout: 0,
+              result: "",
+            }),
+          },
+        });
+        const cmd = { requestId: randomUUID(), action: "split" };
+        const d = (await playBlackjack("split-test", saved.id, cmd)) as {
+          game: BJView;
+        };
+        assert.deepEqual(await playBlackjack("split-test", saved.id, cmd), d);
+        assert.equal((await profile("split-test")).balance, 9800);
+        assert.equal(d.game.hands.length, 2);
+        assert.equal(d.game.dealer[1], null);
+        await assert.rejects(
+          playBlackjack("split-test", saved.id, {
+            requestId: randomUUID(),
+            action: "split",
+          }),
+        );
+        assert.equal((await profile("split-test")).balance, 9800);
+        const first = (await playBlackjack("split-test", saved.id, {
+          requestId: randomUUID(),
+          action: "stand",
+        })) as { game: BJView };
+        assert.equal(first.game.currentHand, 1);
+        assert.equal(first.game.payout, 0);
+        const last = { requestId: randomUUID(), action: "double" };
+        const end = (await playBlackjack("split-test", saved.id, last)) as {
+          game: BJView;
+        };
+        assert.equal(end.game.payout, 200);
+        assert.equal((await profile("split-test")).balance, 9900);
+        await playBlackjack("split-test", saved.id, last);
+        assert.equal((await profile("split-test")).balance, 9900);
+      },
+    );
+    await t.test(
+      "private rooms require invitations, hide hands, survive cold starts and close only empty",
+      async () => {
+        for (const id of ["room-owner", "room-friend", "room-outsider"]) {
+          await db.user.create({ data: { id, name: id } });
+          await db.ledger.create({
+            data: {
+              userId: id,
+              amount: 10000,
+              kind: "welcome",
+              detail: "test",
+            },
+          });
+        }
+        const cmd = {
+          requestId: randomUUID(),
+          op: "create",
+          name: "Friends",
+          big: 20,
+        };
+        const d = (await playPoker("room-owner", cmd)) as {
+          table: import("../shared/types.js").PokerView;
+        };
+        assert.deepEqual(await playPoker("room-owner", cmd), d);
+        const tableId = d.table.id;
+        assert.equal(d.table.custom, true);
+        assert.equal(
+          (await pokerViews("room-outsider")).some((t) => t.id === tableId),
+          false,
+        );
+        await assert.rejects(
+          playPoker("room-outsider", {
+            requestId: randomUUID(),
+            op: "join",
+            tableId,
+            buyIn: 1000,
+          }),
+        );
+        await playPoker("room-friend", {
+          requestId: randomUUID(),
+          op: "invite",
+          code: d.table.inviteCode,
+        });
+        assert.equal(
+          (await pokerViews("room-friend")).some((t) => t.id === tableId),
+          true,
+        );
+        for (const id of ["room-owner", "room-friend"])
+          await playPoker(id, {
+            requestId: randomUUID(),
+            op: "join",
+            tableId,
+            buyIn: 1000,
+          });
+        await assert.rejects(
+          playPoker("room-owner", {
+            requestId: randomUUID(),
+            op: "close",
+            tableId,
+          }),
+        );
+        await atomic(async (tx) => {
+          const row = await tx.pokerTable.findUniqueOrThrow({
+            where: { id: tableId },
+          });
+          const t = row.state as unknown as Table;
+          start(t);
+          await tx.pokerTable.update({
+            where: { id: tableId },
+            data: { state: json(t) },
+          });
+        });
+        await initializeTables(false);
+        let v = (await pokerViews("room-owner")).find((t) => t.id === tableId)!;
+        assert.equal(
+          v.players
+            .find((p) => p.id === "room-friend")!
+            .cards.every((c) => c === null),
+          true,
+        );
+        assert.equal(
+          v.players.find((p) => p.id === "room-owner")!.cards.every(Boolean),
+          true,
+        );
+        await playPoker(v.turn!, {
+          requestId: randomUUID(),
+          op: "action",
+          tableId,
+          version: v.version,
+          action: "fold",
+        });
+        for (const id of ["room-owner", "room-friend"])
+          await playPoker(id, {
+            requestId: randomUUID(),
+            op: "leave",
+            tableId,
+          });
+        await assert.rejects(
+          playPoker("room-friend", {
+            requestId: randomUUID(),
+            op: "close",
+            tableId,
+          }),
+        );
+        await playPoker("room-owner", {
+          requestId: randomUUID(),
+          op: "close",
+          tableId,
+        });
+        assert.equal(
+          await db.pokerTable.findUnique({ where: { id: tableId } }),
+          null,
+        );
+        await assert.rejects(
+          playPoker("room-friend", {
+            requestId: randomUUID(),
+            op: "invite",
+            code: d.table.inviteCode,
+          }),
+        );
+      },
+    );
     await t.test("ledger totals equal wallet balances", async () => {
       for (const u of await db.user.findMany()) {
         const sum = await db.ledger.aggregate({
